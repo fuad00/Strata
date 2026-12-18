@@ -1,0 +1,13 @@
+model_list:
+  - model_name: mistral-nano-95b-uncensored
+    litellm_params:
+      model: openai/nemochonk-maya-m
+      api_base: os.environ/NEMO_API_BASE
+      api_key: os.environ/STRATA_API_KEY
+      timeout: 1800
+    model_info:
+      mode: chat
+      max_input_tokens: 262144
+      max_output_tokens: 32768
+      max_tokens: 32768
+      supports_function_calling: true

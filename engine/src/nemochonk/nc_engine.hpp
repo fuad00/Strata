@@ -146,6 +146,11 @@ public:
 
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
+    struct StateRegion { int device; void* ptr; size_t bytes; };
+    // Valid only at an aligned prefill boundary in the split engine.
+    std::vector<StateRegion> prefix_regions(int pos, int mtp_pos = -1) const;
+    int active_mtp_position() const;
+    bool transfer_prefix(int pos, std::vector<uint8_t>& bytes, bool restore, std::string& err, int mtp_pos = -1);
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
@@ -154,7 +159,7 @@ public:
                         bool need_full_logits,
                         std::vector<float>* out_last_logits,
                         int* out_greedy_id,
-                        std::string& err);
+                        std::string& err, bool continue_prefill = false);
 
     // Optional MTP draft + target verification step (when load_mtp=true).
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),

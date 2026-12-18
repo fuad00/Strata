@@ -1,5 +1,7 @@
 # Strata · Mistral 5 Nano (95B-A7B) `sm_86` CUDA Rewrite (1× to 4× RTX 3090)
 
+**[Dual RTX 4090 deployment: four active Nemo slots, 256K context, LiteLLM config and measured throughput](profiles/nemo-dual-4090/)**
+
 Custom Ampere (`sm_86`) CUDA and CPU-offload optimization of `strata-nemochonk` for **Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B total / 7B active, native MXFP4, ~59 GiB)** running on used **RTX 3090 (24 GB)** cards over **PCIe 3.0 x16** with **zero NVLink**.
 
 - **Zero weight modification or GGUF conversion** — loads official safetensors and Tekken tokenizer directly.

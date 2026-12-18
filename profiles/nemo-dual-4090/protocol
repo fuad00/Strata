@@ -1,0 +1,13 @@
+#!/usr/bin/python3
+import os
+os.environ["CUDA_VISIBLE_DEVICES"]="0,1"
+from pathlib import Path
+profile=Path(__file__).resolve().parent
+repo=profile.parents[1]
+args="--model weights --serve --dense-quant q6all --stable --tp-wy 1 --placement split --split-fast --cpu-q8 --cpu-threads 24 --chunk 256 --stage-min 128 --stage-batch 4 --vram-reserve-gb 0.50 --tp-mx-q8 0 --route-packet --split-early-cpu --mtp 1 --mtp-depth 3 --cvec weights/mistral5-nano-cvec-uncensored.ncb --cvec-scale 0.7 --gpus 2 --expert-profile hot --draft-slots 512 --mtp-floor 0.50 --cache-warm 64 --cache-budget 4 --conversation-cache-mib 8192 --ctx 262144".split()
+weights=Path(os.environ["NEMO_WEIGHTS"]).resolve()
+args[args.index("--model")+1]=str(weights)
+args[args.index("--cvec")+1]=str(weights/"mistral5-nano-cvec-uncensored.ncb")
+args[args.index("--expert-profile")+1]=str(profile/"hot")
+binary=repo/"build-nemo/strata-nemochonk"
+os.execv(binary,[str(binary),*args])

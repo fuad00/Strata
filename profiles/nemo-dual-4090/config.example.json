@@ -1,0 +1,12 @@
+{
+  "exe": "./protocol",
+  "args": [],
+  "cwd": ".",
+  "backend": "cuda",
+  "gpu": 0,
+  "model_name": "nemochonk-maya-m",
+  "tokenizer": "./tokenizer",
+  "host": "127.0.0.1",
+  "port": 18800,
+  "engine_silence_s": 1800
+}

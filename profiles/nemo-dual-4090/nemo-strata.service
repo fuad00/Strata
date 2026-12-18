@@ -1,0 +1,15 @@
+[Unit]
+Description=Nemo on Strata, shared weights across two RTX 4090
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/Strata
+EnvironmentFile=/etc/nemo-strata.env
+Environment=NEMO_ACTIVE_SLOTS=4
+ExecStart=/opt/Strata/.venv/bin/python /opt/Strata/profiles/nemo-dual-4090/launch.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=25
+
+[Install]
+WantedBy=multi-user.target

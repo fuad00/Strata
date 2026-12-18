@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <list>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -161,6 +162,7 @@ void print_usage() {
         "  --peer-device ID       Asymmetric Peer Experts GPU (keeps all dense/KV on GPU0, MoE tier on ID)\n"
         "  --peer-direct 0|1      Direct PCIe mapped-flag signal for --peer-device (default: env STRATA_PEER_DIRECT_SIGNAL)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
+        "  --conversation-cache-mib N   RAM budget for split-engine prompt checkpoints (0 disables)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 256)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
@@ -234,12 +236,102 @@ int run_info(const std::string& model_dir) {
     return 0;
 }
 
-int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+// Keep chunk-aligned prefill checkpoints. Later turns may serialize reasoning
+// or tool output differently, so compare the actual token IDs before reuse.
+class ConversationCache {
+    struct Entry {
+        std::vector<int> prefix;
+        std::vector<uint8_t> state;
+        size_t size() const { return state.size() + prefix.size() * sizeof(int); }
+    };
+    std::list<Entry> entries;
+    size_t budget, used = 0;
+    unsigned evictions = 0;
+
+    void report(const char* event, size_t tokens) const {
+        std::fprintf(stderr, "conversation cache: %s %zu tokens parked=%zu bytes=%zu evictions=%u\n",
+                     event, tokens, entries.size(), used, evictions);
+    }
+public:
+    explicit ConversationCache(size_t bytes) : budget(bytes) {}
+
+    bool prefill(NcEngine& eng, const std::vector<int>& ids, int chunk, bool sample,
+                 std::vector<float>& logits, int& next, std::string& err) {
+        eng.reset_state();
+        int reused = 0;
+        const int total = static_cast<int>(ids.size());
+        if (chunk <= 0) { err = "invalid prefill chunk size"; return false; }
+        // Leave a real suffix for the logits and MTP boundary on repeats.
+        const int boundary = budget && total >= 1024 + 8 ? (total - 8) / chunk * chunk : 0;
+        if (boundary >= 1024) {
+            auto best = entries.end();
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
+                if (it->prefix.size() <= size_t(boundary) && it->prefix.size() > size_t(reused) &&
+                    std::equal(it->prefix.begin(), it->prefix.end(), ids.begin())) {
+                    best = it;
+                    reused = static_cast<int>(it->prefix.size());
+                }
+            }
+            if (best != entries.end()) {
+                if (!eng.transfer_prefix(reused, best->state, true, err)) return false;
+                entries.splice(entries.begin(), entries, best);
+                report("restored", reused);
+                std::printf("RESUME %d\n", reused);
+                std::fflush(stdout);
+            }
+            if (boundary > reused) {
+                size_t state_bytes = 0;
+                for (const auto& r : eng.prefix_regions(boundary)) state_bytes += r.bytes;
+                const size_t cost = state_bytes + size_t(boundary) * sizeof(int);
+                if (state_bytes && cost <= budget) {
+                    if (!eng.forward_tokens(ids.data() + reused, boundary - reused, false,
+                                            nullptr, nullptr, err, reused > 0)) return false;
+                    if (best != entries.end()) {
+                        used -= best->size();
+                        entries.erase(best);
+                    }
+                    while (!entries.empty() && (used > budget - cost || entries.size() >= 8)) {
+                        used -= entries.back().size();
+                        entries.pop_back();
+                        ++evictions;
+                    }
+                    try {
+                        Entry entry;
+                        entry.prefix.assign(ids.begin(), ids.begin() + boundary);
+                        entry.state.resize(state_bytes);
+                        if (!eng.transfer_prefix(boundary, entry.state, false, err)) return false;
+                        entries.push_front(std::move(entry));
+                        used += cost;
+                        report("parked", boundary);
+                    } catch (const std::bad_alloc&) {
+                        std::fprintf(stderr, "conversation cache: allocation failed; skip parking\n");
+                    }
+                    return eng.forward_tokens(ids.data() + boundary, total - boundary, sample,
+                                              sample ? &logits : nullptr, &next, err, true);
+                }
+            }
+        }
+        return eng.forward_tokens(ids.data() + reused, total - reused, sample,
+                                  sample ? &logits : nullptr, &next, err, reused > 0);
+    }
+};
+
+#include "slots.inc"
+
+int run_serve(NcEngine& eng, const NcEngineOpts& opts, int cache_mib) {
+    if (auto count = std::getenv("NEMO_ACTIVE_SLOTS")) {
+        int n=std::atoi(count);
+        if (n != 2 && n != 4) return 2;
+        return run_slots(eng,opts,n,cache_mib);
+    }
+    ConversationCache cache(size_t(cache_mib) << 20);
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
+    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
                 pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded);
+    if (cache_mib) std::printf(" conversation_cache_mib=%d conversation_cache_slots=8", cache_mib);
+    std::putchar('\n');
     std::printf("READY %d 2\n", opts.max_ctx);
     std::fflush(stdout);
 
@@ -267,14 +359,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             auto ids = parse_csv_ints(tok_csv);
             if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
 
-            eng.reset_state();
+            if (ids.size() > static_cast<size_t>(opts.max_ctx)) {
+                std::printf("ERR context overflow\n"); std::fflush(stdout); continue;
+            }
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
             int next_id = 0;
             std::string err;
             auto t0 = std::chrono::steady_clock::now();
-            if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
-                                    temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+            if (!cache.prefill(eng, ids, opts.max_chunk, temp > 0.0f, logits, next_id, err)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
@@ -346,6 +439,7 @@ int main(int argc, char** argv) {
     float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
     int top_k = 0;
     uint64_t seed = 42;
+    int cache_mib = 0;
     bool do_info = false, do_bench = false, do_serve = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -413,6 +507,12 @@ int main(int argc, char** argv) {
         else if (a == "--peer-device") opts.peer_device = std::atoi(nx().c_str());
         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-mib") {
+            auto value = nx();
+            auto parsed = std::from_chars(value.data(), value.data() + value.size(), cache_mib);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || cache_mib < 0)
+                { std::fprintf(stderr, "invalid conversation cache budget\n"); return 2; }
+        }
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") opts.max_chunk = std::atoi(nx().c_str());
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
@@ -490,12 +590,16 @@ int main(int argc, char** argv) {
     }
 
     NcEngine eng;
+    if (cache_mib && (!do_serve || opts.placement != "split" || !opts.split_fast || opts.max_chunk < 8)) {
+        std::fprintf(stderr, "conversation cache requires --serve --placement split --split-fast and chunk >= 8\n");
+        return 2;
+    }
     if (!eng.load(opts, err)) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
         return 1;
     }
 
-    if (do_serve) return run_serve(eng, opts);
+    if (do_serve) return run_serve(eng, opts, cache_mib);
 
     if (do_bench) {
         auto pp_lens = parse_csv_ints(pp_csv);

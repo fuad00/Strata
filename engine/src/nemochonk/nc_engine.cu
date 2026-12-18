@@ -3265,11 +3265,76 @@ void NcEngine::reset_state() {
     }
 }
 
+int NcEngine::active_mtp_position() const { return impl_->mtp.pos; }
+
+std::vector<NcEngine::StateRegion> NcEngine::prefix_regions(int pos, int mtp_pos) const {
+    std::vector<StateRegion> regions;
+    if (tp_ || pos <= 0 || pos > opts_.max_ctx) return regions;
+    auto attention = [&](const DsaCache& cache, int gpu, size_t rows) {
+        regions.push_back({gpu, cache.k_cache, rows * cfg_.head_dim * 2});
+        regions.push_back({gpu, cache.v_cache, rows * cfg_.head_dim * 2});
+        regions.push_back({gpu, cache.idx_k_cache, rows * cfg_.dsa_head_dim * 2});
+    };
+    for (const auto& block : impl_->blocks) {
+        int gpu = impl_->gpus[block.gpu_slot].dev_id;
+        if (block.spec.mixer == MixerKind::GDP) {
+            const auto& g = impl_->gdp_states[block.spec.gdp_idx];
+            regions.push_back({gpu, g.q_conv, size_t(cfg_.gdp_q_dim()) * 3 * 2});
+            regions.push_back({gpu, g.k_conv, size_t(cfg_.gdp_k_dim()) * 3 * 2});
+            regions.push_back({gpu, g.v_conv, size_t(cfg_.gdp_v_dim()) * 3 * 2});
+            regions.push_back({gpu, g.ssm, size_t(cfg_.gdp_n_v_heads) * cfg_.gdp_v_head_dim *
+                                          cfg_.gdp_qk_head_dim * sizeof(float)});
+        } else {
+            attention(impl_->dsa_caches[block.spec.dsa_idx], gpu, pos);
+        }
+    }
+    if (impl_->mtp.loaded) {
+        const auto& last = impl_->gpus.back();
+        attention(impl_->mtp.cache, last.dev_id, mtp_pos < 0 ? pos - 1 : mtp_pos);
+        regions.push_back({last.dev_id, last.d_saved_last_h, size_t(cfg_.dim) * 2});
+    }
+    return regions;
+}
+
+bool NcEngine::transfer_prefix(int pos, std::vector<uint8_t>& bytes, bool restore, std::string& err, int mtp_pos) {
+    const auto regions = prefix_regions(pos, mtp_pos);
+    if (mtp_pos < 0) mtp_pos = pos - 1;
+    if (regions.empty() || (!restore && (cur_pos_ != pos ||
+            (impl_->mtp.loaded && impl_->mtp.pos != mtp_pos)))) {
+        err = "invalid conversation cache boundary";
+        return false;
+    }
+    // The split engine uses multiple compute, copy and graph streams. No buffer
+    // may still be in flight when ownership changes to a different conversation.
+    for (const auto& gpu : impl_->gpus) {
+        NC_CUDA_CHECK(cudaSetDevice(gpu.dev_id));
+        NC_CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    size_t offset = 0;
+    for (const auto& r : regions) {
+        if (r.bytes > bytes.size() - offset) { err = "short conversation snapshot"; return false; }
+        NC_CUDA_CHECK(cudaSetDevice(r.device));
+        if (restore) {
+            NC_CUDA_CHECK(cudaMemcpy(r.ptr, bytes.data() + offset, r.bytes, cudaMemcpyHostToDevice));
+        } else {
+            NC_CUDA_CHECK(cudaMemcpy(bytes.data() + offset, r.ptr, r.bytes, cudaMemcpyDeviceToHost));
+        }
+        offset += r.bytes;
+    }
+    if (offset != bytes.size()) { err = "invalid conversation snapshot size"; return false; }
+    if (restore) {
+        cur_pos_ = pos;
+        if (impl_->mtp.loaded) impl_->mtp.pos = mtp_pos;
+        impl_->verify_ready = false;
+    }
+    return true;
+}
+
 bool NcEngine::forward_tokens(const int* token_ids, int T,
                               bool need_full_logits,
                               std::vector<float>* out_last_logits,
                               int* out_greedy_id,
-                              std::string& err) {
+                              std::string& err, bool continue_prefill) {
     if (T <= 0) return true;
     if (cur_pos_ + T > opts_.max_ctx) {
         err = "context overflow: pos=" + std::to_string(cur_pos_) + " + T=" + std::to_string(T) +
@@ -3496,7 +3561,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
         // If MTP is loaded and this is a multi-token prefill, populate MTP KV cache in ONE batched pass
         // including the boundary pair (token[done], prev_chunk_last_h) when done > 0!
         if (impl_->mtp.loaded && T > 1) {
-            if (done > 0 && impl_->mtp.pos < opts_.max_ctx) {
+            if ((done > 0 || continue_prefill) && impl_->mtp.pos < opts_.max_ctx) {
                 impl_->pipe_ids=pipe?prompt+done:nullptr;
                 impl_->run_mtp_step(gl, cfg_, token_ids[done], gl.d_saved_last_h,
                                     nullptr, opts_.shortcut_overlap, 0, stats_);
