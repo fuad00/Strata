@@ -140,33 +140,78 @@ class Backend:
         self.turns = collections.deque()
         self.live = [None] * 4
         self.waiting = 0
+        self.decoding = set()
+        threading.Thread(target=self.dispatch, daemon=True).start()
         threading.Thread(target=self.watch, daemon=True).start()
 
     def watch(self):
         self.proc.wait()
         os._exit(1)
 
-    def call(self, cmd):
-        ticket = object()
-        with self.cv:
-            self.turns.append(ticket)
-            self.cv.wait_for(lambda: self.turns[0] is ticket)
-        try:
-            self.proc.stdin.write(cmd + "\n")
-            line = self.proc.stdout.readline().split()
-            if not line or line[0] not in ("OK", "STEP"):
-                raise RuntimeError("engine rejected slot command")
-            return line
-        finally:
+    def dispatch(self):
+        # Exactly one owner of the stdio stream. Wait only for other lanes
+        # already decoding, never for a prefill or an idle client.
+        while True:
             with self.cv:
-                self.turns.popleft()
-                self.cv.notify_all()
+                self.cv.wait_for(lambda: self.turns)
+                if self.turns[0][1] is not None and len(self.turns) < len(
+                    self.decoding
+                ):
+                    self.cv.wait_for(
+                        lambda: len(self.turns) >= len(self.decoding), timeout=0.001
+                    )
+                group = [self.turns.popleft()]
+                if group[0][1] is not None:
+                    while (
+                        self.turns and self.turns[0][1] is not None and len(group) < 4
+                    ):
+                        group.append(self.turns.popleft())
+                    if len(group) == 3:
+                        self.turns.appendleft(group.pop())
+            try:
+                cmd = group[0][0]
+                if len(group) > 1:
+                    group.sort(key=lambda x: x[1])
+                    mask = sum(1 << t[1] for t in group)
+                    cmd = f"BATCH {group[0][1]} {mask}"
+                self.proc.stdin.write(cmd + "\n")
+                self.proc.stdin.flush()
+                for _, _, reply in group:
+                    line = self.proc.stdout.readline().split()
+                    if not line or line[0] not in ("OK", "STEP"):
+                        raise RuntimeError("engine rejected slot command")
+                    reply.put(line)
+            except Exception as e:
+                for _, _, reply in group:
+                    reply.put(e)
+                if self.proc.poll() is not None:
+                    return
+
+    def call(self, cmd, lane=None):
+        reply = queue.SimpleQueue()
+        with self.cv:
+            self.turns.append((cmd, lane, reply))
+            self.cv.notify_all()
+        result = reply.get()
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     def steps(self, slot, ids, limit):
         body = json.dumps(dict(ids=ids, max_tokens=limit), separators=(",", ":"))
         self.call(f"OPEN {slot} {body}")
-        while True:
-            _, read, done, *tokens = self.call(f"STEP {slot}")
-            yield int(read), list(map(int, tokens))
-            if done == "1":
-                break
+        lane = None
+        try:
+            while True:
+                _, read, done, *tokens = self.call(f"STEP {slot}", lane)
+                if tokens and lane is None and done != "1":
+                    with self.cv:
+                        self.decoding.add(slot)
+                    lane = slot
+                yield int(read), list(map(int, tokens))
+                if done == "1":
+                    break
+        finally:
+            with self.cv:
+                self.decoding.discard(slot)
+                self.cv.notify_all()

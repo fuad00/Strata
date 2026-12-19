@@ -98,12 +98,108 @@ struct ActiveSlot {
     }
 };
 
+// Each lane retains its own draft history and causal address space. The
+// verifier consumes one packed matrix of 16 rows per participating lane.
+struct VerifyBatch {
+    std::unique_ptr<Graph> graphs[2][16];
+    d::RoundOutput* outputs[2]{};
+    unsigned long long rounds[5]{};
+    void init(Session& s){
+        s.each([&](Rank& r){
+            require(r.batch>=64 && r.cfg.fused,"batch needs fused projections and 64 scratch rows");
+            CU(cudaHostAlloc(&outputs[r.id],4*sizeof(d::RoundOutput),cudaHostAllocDefault));
+        });
+    }
+    void invalidate(Session& s,int id){
+        s.each([&](Rank& r){
+            for(int mask=0;mask<16;mask++)if(mask&(1<<id))graphs[r.id][mask].reset();
+        });
+    }
+    void run(Session& s,ActiveSlot* slots,int mask,int first){
+        int ids[4],count=0;
+        for(int i=0;i<4;i++)if(mask&(1<<i)){
+            require(slots[i].started&&!slots[i].done,"batch lane inactive");
+            ids[count++]=i;
+        }
+        require((count==2||count==4)&&ids[0]==first,"invalid batch");
+        s.each([&](Rank& r){
+            auto& g=graphs[r.id][mask];
+            auto select=[&](int j){
+                if(j==0)return;
+                auto& a=slots[first].device[r.id];
+                auto& b=slots[ids[j]].device[r.id];
+                a.exchange(r); b.exchange(r);
+            };
+            auto restore=[&](int j){
+                if(j==0)return;
+                slots[ids[j]].device[r.id].exchange(r);
+                slots[first].device[r.id].exchange(r);
+            };
+            if(!g)r.capture(g,[&]{
+                t::Engine* engines[4];
+                for(int j=0;j<count;j++){
+                    select(j);
+                    engines[j]=r.engine.get();
+                    r.propose_slot();
+                    restore(j);
+                }
+                for(int j=0;j<count;j++){
+                    auto b=j?slots[ids[j]].device[r.id].buf:r.buf;
+                    lookup<<<16,512,0,r.stream>>>(r.embedding,b->ids,r.w.res+j*16*H,nullptr);
+                }
+                r.engine->shadow(16*count,r.stream,engines);
+                for(int j=0;j<count;j++){
+                    select(j);
+                    auto view=r.w;
+                    int row=j*16;
+                    view.x+=row*H;view.z.a+=row*H;view.z.scale+=row;view.z.sum+=row*(H/256);
+                    r.project(t::Op::head,52,16,H,view,r.stream);
+                    d::commit(r.state,r.buf->ids,r.buf->target,r.out,r.stream);
+                    CU(Rank::publish(&r,r.state,r.stream));
+                    CU(cudaMemcpyAsync(outputs[r.id]+j,r.out,sizeof(*r.out),cudaMemcpyDeviceToHost,r.stream));
+                    restore(j);
+                }
+            });
+            CU(g->replay(r.stream));
+        });
+        s.sync();s.mesh.verify();
+        if(++rounds[count]==1||rounds[count]%32==0)
+            cerr<<"verify batch="<<count<<" rows="<<16*count<<" rounds="<<rounds[count]<<"\n";
+        for(int j=0;j<count;j++){
+            auto& a=outputs[0][j];auto& b=outputs[1][j];
+            require(a.count>0&&a.count<=16&&a.pos==b.pos&&a.count==b.count&&a.stop_flag==b.stop_flag&&
+                    std::equal(a.emitted_ids,a.emitted_ids+a.count,b.emitted_ids),"batch rank mismatch");
+            auto& slot=slots[ids[j]];
+            slot.generated+=a.count;
+            int last=a.emitted_ids[a.count-1];
+            slot.done=a.stop_flag||slot.generated>=slot.limit||last==200001||last==200008;
+            if(slot.done)s.each([&](Rank& r){
+                if(j)slots[ids[j]].device[r.id].exchange(r);
+                r.validate(slot.length+slot.generated-1);
+                if(j)slots[ids[j]].device[r.id].exchange(r);
+            });
+            cout<<"STEP "<<slot.length<<" "<<int(slot.done);
+            for(int k=0;k<a.count;k++)cout<<" "<<a.emitted_ids[k];
+            cout<<"\n";
+        }
+        cout.flush();
+    }
+    ~VerifyBatch(){
+        for(int i=0;i<2;i++){
+            cudaSetDevice(i);
+            for(auto& g:graphs[i])g.reset();
+            if(outputs[i])cudaFreeHost(outputs[i]);
+        }
+    }
+};
+
 int serve_slots(Session& session,int capacity) {
     require(session.mesh.nr==2&&session.mesh.na==2,"four slots require TP2");
     ActiveSlot slots[4];
     session.each([&](Rank& r){
         for(int i=1;i<4;++i)slots[i].device[r.id].allocate(r);
     });
+    VerifyBatch batch;batch.init(session);
     int current=0;
     cout<<"READY 4 "<<capacity<<std::endl;
     string line;
@@ -120,7 +216,11 @@ int serve_slots(Session& session,int capacity) {
             current=id;
         }
         auto& slot=slots[id];
-        if(op=="OPEN"){
+        if(op=="BATCH"){
+            int mask=0;require(bool(in>>mask)&&mask>0&&mask<16,"invalid mask");
+            batch.run(session,slots,mask,id);
+        }else if(op=="OPEN"){
+            batch.invalidate(session,id);
             string body;std::getline(in,body);
             vector<int> ids;int limit;
             if(!parse_request(body,capacity,V,ids,limit)){
