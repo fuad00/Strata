@@ -291,7 +291,7 @@ struct Rank: t::Linear {
         require(!sim||(n==1&&(sim==2||sim==4)&&(sim_attn==2||sim_attn==sim)),"invalid simulated topology");
         if(sim)partial_rows=mem.alloc<float>(sim*16*H);
         int ar=id%na,q=4096/na,kv=na==1?256:128,ff=I/n;
-        if(batch>128&&capacity<=32768){
+        if(batch>128&&capacity<=262144){
             w.decoded_k=mem.alloc<B>(size_t(capacity)*kv);
             w.decoded_v=mem.alloc<B>(size_t(capacity)*kv);
         }
@@ -847,6 +847,8 @@ struct Session {
             f.close();require(f.good(),"prefill output");
         }
         vector<int> ids{first};int rounds=0;
+        const bool stream = test.path=="stdio" && env("GLIMMER_STREAM",0);
+        if(stream) cout << "T " << first << std::endl;
         while(int(ids.size())<test.tokens&&ids.back()!=200001&&ids.back()!=200008){
             int need=p+int(ids.size())-1+(serial?1:16);
             if(need>live){
@@ -877,6 +879,12 @@ struct Session {
                 require(a.count>0&&a.count<=16&&a.count==b.count&&a.pos==b.pos&&
                        std::equal(a.emitted_ids,a.emitted_ids+a.count,b.emitted_ids),"TP result mismatch");
             }
+            if(stream){
+                cout << "T";
+                for(int i=0;i<a.count && int(ids.size())+i<test.tokens;++i)
+                    cout << " " << a.emitted_ids[i];
+                cout << std::endl;
+            }
             ids.insert(ids.end(),a.emitted_ids,a.emitted_ids+a.count);
             ++rounds;if(a.stop_flag)break;
         }
@@ -899,6 +907,7 @@ struct Session {
         cout<<"]}"<<std::endl;
     }
 };
+#include "slots.inc"
 }
 int main(int argc,char** argv){
     try{
@@ -935,7 +944,7 @@ int main(int argc,char** argv){
         vector<Case> tests;int cap=32;
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
-            require(capacity>=32&&capacity<=32768,"capacity must be in [32,32768]");
+            require(capacity>=32&&capacity<=262144,"capacity must be in [32,262144]");
             require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
                     &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for stdio");
             if(devices>1)setenv("GLIMMER_DRAFT_TP","2",0);
@@ -957,6 +966,7 @@ int main(int argc,char** argv){
         cerr<<"verified weights in "<<now()-started<<" s\n";
         if(serve){
             Session session(devices,false,wt,dr,capacity);
+            if(env("GLIMMER_SLOTS",0)==4)return serve_slots(session,capacity);
             cout<<"{\"ready\":true,\"capacity\":"<<capacity<<"}"<<std::endl;
             string line;
             while(std::getline(std::cin,line)){
