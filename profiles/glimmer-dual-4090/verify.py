@@ -1,4 +1,5 @@
 import concurrent.futures as cf
+import csv
 import json
 import os
 import sys
@@ -76,8 +77,15 @@ def user(text):
     return [dict(role="user", content=text)]
 
 
-if len(sys.argv) != 2 or sys.argv[1] not in ("tools", "load", "context", "long"):
-    sys.exit("usage: verify.py tools|load|context|long")
+if len(sys.argv) != 2 or sys.argv[1] not in (
+    "tools",
+    "load",
+    "context",
+    "long",
+    "bench",
+    "mixed",
+):
+    sys.exit("usage: verify.py tools|load|context|long|bench|mixed")
 mode = sys.argv[1]
 if mode == "context":
     start = "This is a lookup task. The archive identification code is CITRUS-7284. Keep this exact code for the final answer.\n"
@@ -89,7 +97,10 @@ if mode == "context":
         )
         + end
     )
-    print(call(user(prompt), 3072), flush=True)
+    result = call(user(prompt), 3072)
+    print(result, flush=True)
+    if "CITRUS-7284" not in result["text"]:
+        sys.exit("Missing identifier")
 if mode == "long":
     prompt = (
         "Keep the following identifier for the final question. Archive identifier: CITRUS-7284.\n"
@@ -144,10 +155,44 @@ if mode == "tools":
             ]
         )
         print(call(msgs, 256, tools=tools), flush=True)
-if mode == "load":
-    for n in (2, 4):
+if mode == "mixed":
+    barrier = threading.Barrier(3)
+
+    def probe(tag):
+        row = call(
+            user("Reply with the single identifier " + tag + "."), 120, True, barrier
+        )
+        if tag not in row["text"]:
+            raise ValueError(row)
+        return row
+
+    with cf.ThreadPoolExecutor(max_workers=3) as pool:
+        for result in pool.map(probe, ["ORANGE931", "DELTA503", "PEAR206"]):
+            print(result, flush=True)
+if mode in ("load", "bench"):
+    runs = {1: 0, 2: 0, 4: 0}
+    if mode == "bench":
+        label = os.environ["VARIANT"]
+        if label not in ("orig", "batch"):
+            sys.exit("Set VARIANT to orig or batch")
+        writer = csv.writer(sys.stdout, lineterminator="\n")
+        writer.writerow(
+            [
+                "version",
+                "concurrency",
+                "run",
+                "request",
+                "ttft_s",
+                "decode_tps",
+                "input_tokens",
+                "completion_tokens",
+                "finish",
+            ]
+        )
+    for n in (1, 2, 4, 4, 2, 1, 2, 1, 4) if mode == "bench" else (2, 4):
+        runs[n] += 1
         gate = threading.Barrier(n)
-        with cf.ThreadPoolExecutor() as ex:
+        with cf.ThreadPoolExecutor(max_workers=n) as ex:
             fs = [
                 ex.submit(
                     call,
@@ -161,4 +206,20 @@ if mode == "load":
                 for i in range(n)
             ]
             for i, f in enumerate(fs):
-                print(n, i + 1, f.result(), flush=True)
+                row = f.result()
+                if mode == "bench":
+                    writer.writerow(
+                        [
+                            label,
+                            n,
+                            runs[n],
+                            i + 1,
+                            row["ttft"],
+                            row["tps"],
+                            row["prompt"],
+                            row["n"],
+                            row["end"],
+                        ]
+                    )
+                else:
+                    print(n, i + 1, row, flush=True)
