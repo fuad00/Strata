@@ -31,7 +31,7 @@ TTFT starts at the HTTP request and ends at the first nonempty content, reasonin
 Use Linux, two visible RTX 4090s, a compatible driver, CUDA **13.x** toolkit, CMake 3.20+, a C++20 compiler, OpenMP, OpenSSL development headers and Python 3.11+. Check that nvcc points to CUDA 13 before configuring.
 
 ```bash
-git clone --branch codex/glimmer-tp2-active-slots --single-branch https://github.com/fuad00/Strata.git
+git clone --branch glimmer-tp2-stable --single-branch https://github.com/fuad00/Strata.git
 cd Strata
 P=profiles/glimmer-dual-4090
 python3 -m venv .venv
