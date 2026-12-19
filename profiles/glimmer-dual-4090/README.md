@@ -1,37 +1,37 @@
-# Muse Glimmer 1.5 30B on two RTX 4090s
+# Muse Glimmer 1.5 30B · batched verification on dual RTX 4090
 
-One copy of the INT4 weights is split across two 24 GiB cards over PCIe. One runner serves four active conversations with separate KV state. The gateway alternates bounded prefill chunks and DFlash-2 decode rounds. Other requests wait for a free slot. This is time sharing with shared weights. Four slots do not imply four independent GPUs or a four-way batched CUDA kernel.
+One INT4 model is split over two 24 GiB GPUs using TP2 over PCIe. Four active slots have private KV caches and DFlash-2 state. The gateway schedules bounded prefill chunks and groups ready decode lanes. Two or four lanes share dense target projections over 32 or 64 rows. With three ready lanes the oldest two run together and the third stays at the head of the queue. Draft generation, causal attention, output heads and acceptance remain per conversation.
 
-Based on [alesha-pro/Strata at 163bf75](https://github.com/alesha-pro/Strata/tree/163bf75776e12d299bf431912d9e7c6986203733). The measured build targets **sm_86** on Ada hardware, with no NVLink, no peer access and no optional cuBLASLt path. Observed memory use was ~15.9 GiB per GPU. Usage can vary with workload.
+The TP2 exchange keeps BF16 on the wire and converts the summed result directly into the residual branch buffer. Set GLIMMER_PAIR_BRANCH=0 before starting the runner to disable this optimization. Both changes were benchmarked together. The deployment uses CUDA 13, sm_86, no NVLink, no peer access and no optional cuBLASLt path.
 
-## LiteLLM results
+## LiteLLM measurements
 
-One synchronized streaming run per concurrency level. Each prompt requested a Python log parser and tests. All six requests had 184 input tokens and stopped at the 384-token limit. These figures measure serving speed, not coding accuracy.
+| Concurrent requests | Baseline TTFT (s) | Batched TTFT (s) | Baseline TPS | Batched TPS | Decode change |
+|---:|---:|---:|---:|---:|---:|
+| 1 | ~0.176 | ~0.170 | ~253.2 | ~253.5 | +0.1% |
+| 2 | ~0.340 | ~0.367 | ~123.8 | ~135.4 | +9.3% |
+| 4 | ~0.649 | ~0.660 | ~60.5 | ~87.9 | +45.3% |
 
-| Concurrent | Request | TTFT (s) | Decode (TPS) |
-|---:|---:|---:|---:|
-| 2 | 1 | ~0.452 | ~116.3 |
-| 2 | 2 | ~0.472 | ~113.8 |
-| 4 | 1 | ~0.705 | ~63.1 |
-| 4 | 2 | ~0.738 | ~61.1 |
-| 4 | 3 | ~0.721 | ~60.0 |
-| 4 | 4 | ~0.756 | ~60.0 |
+[Raw measurements](batched-decode.csv) · [Median calculator](summarize.py) · [Baseline source](https://github.com/fuad00/Strata/tree/e6fb388eff879aebffd54ef661cd513ae104abc6)
 
-TTFT starts at the HTTP request and ends at the first nonempty content, reasoning or tool delta. It includes proxy and queue time. Decode TPS is (completion tokens − 1) / elapsed seconds between first and last nonempty deltas. SSE chunking can affect this estimate. Settings were greedy with low reasoning effort.
+Each cell is the median across requests at that concurrency, with three synchronized runs per level per build. The 42 streaming requests used 184 input tokens, greedy generation, low reasoning effort and a 384-token cap. All reached the cap. These short code prompts measure speed only. At two and four requests, median TTFT increased by ~27 ms and ~11 ms respectively.
 
-### Long prompts and tools
+TTFT measures time from the client HTTP request to the first nonempty reasoning, content or tool delta, including queue and proxy time. Decode TPS is (completion tokens − 1) / seconds between the first and last nonempty deltas per request. Streaming chunk sizes affect this estimate. The CSV identifies the original round-robin build as `orig` and the new one as `batch`.
 
-- **258,196 input tokens** of numbered records. TTFT ~188.523 s. The model returned the opening identifier `CITRUS-7284` correctly, with 51 completion tokens including reasoning.
-- **261,838 input tokens** of repetitive padding. TTFT ~192.622 s. The model used all 256 completion tokens on reasoning and produced no visible answer. This run only demonstrated input capacity.
-- Three short probes during the repetitive prefill returned their markers with TTFT ~1.081 / ~1.427 / ~1.098 s and decode ~23.9 / ~18.5 / ~22.1 TPS. Four simultaneous full 256K prompts remain untested.
-- Streaming and non-streaming calls emitted `get_stock` with SKU `LAMP42` and integer quantity 7. A tool result linked by `tool_call_id` produced `ALPHA732`. A separate typed-argument check covered a string with leading zeroes, integer, boolean, list and nested object.
+### Long context and functional checks
+
+Through LiteLLM the 262,144-token profile accepted 258,196 prompt tokens, retrieved `CITRUS-7284` from the opening line and stopped normally after 51 completion tokens. TTFT was ~187.83 s.
+
+While the long prefill was active, three simultaneous short requests returned their own identifiers with TTFT ~1.114 / ~1.442 / ~1.131 s. This tests one large prompt alongside three small ones. Four full windows in parallel remain untested.
+
+Streaming and non-streaming calls emitted `get_stock` for SKU `LAMP42` and integer quantity 7. Returning a tool result with its call ID yielded `ALPHA732`. Four concurrent calls with distinct SKUs and quantities returned all four matching warehouse codes. A typed argument check covered a leading-zero string, integer, boolean, list and nested object. After disconnecting one of two active clients, its neighbor continued to the 1,000-token cap.
 
 ## Build
 
 Use Linux, two visible RTX 4090s, a compatible driver, CUDA **13.x** toolkit, CMake 3.20+, a C++20 compiler, OpenMP, OpenSSL development headers and Python 3.11+. Check that nvcc points to CUDA 13 before configuring.
 
 ```bash
-git clone --branch glimmer-tp2-stable --single-branch https://github.com/fuad00/Strata.git
+git clone --branch glimmer-tp2-batched-decode --single-branch https://github.com/fuad00/Strata.git
 cd Strata
 P=profiles/glimmer-dual-4090
 python3 -m venv .venv
@@ -88,3 +88,24 @@ python "$P/verify.py" long
 ```
 
 The replay script prints per-request results. The tools check supplies a synthetic warehouse response locally. The context and long modes reproduce the numbered and repetitive prompts respectively. Token counts can change with tokenizer or template revisions.
+
+### Replay the A/B comparison
+
+Use the same LiteLLM route, GPU pair and weights for both services. Keep this branch's verification scripts on the client for both runs. Warm each server with the tools check before measuring. Run only the command corresponding to the active build.
+
+```bash
+# Baseline server
+VARIANT=orig python "$P/verify.py" bench > orig.csv
+# Batched server
+VARIANT=batch python "$P/verify.py" bench > batch.csv
+(head -1 orig.csv; tail -n +2 orig.csv; tail -n +2 batch.csv) > comparison.csv
+python "$P/summarize.py" comparison.csv
+# Recompute the published results without making API calls
+python "$P/summarize.py"
+```
+
+To reproduce the mixed-load check, start `verify.py context` in one terminal. When the monitor shows active prefill, start `verify.py mixed` in another terminal. The long prompt is expensive and may exceed short client timeouts.
+
+### Rollback
+
+Keep a separate checkout of the baseline at commit `e6fb388` and build it in its own directory. Before switching, drain active requests. Stop the service and restore the previous runner **and** its Python backend together. The batched gateway uses a new stdio command. Keep the same model directory, key and proxy route. Start the service, check /health and repeat the tools check through LiteLLM.

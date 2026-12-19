@@ -380,7 +380,7 @@ struct Rank: t::Linear {
     void run(l::Job& j,cudaStream_t st,bool draft=false){
         j.subgroup=subgroup;
         if(j.head==l::Head::none){
-            j.tile=tile;
+            j.tile=j.m==32?32:tile;
             if(j.w[0].l.n<=6656)j.split=std::min(split,j.w[0].l.groups());
             if(tune){
                 int width=0;for(int i=0;i<j.count;i++)width+=j.w[i].l.n;
@@ -481,6 +481,10 @@ struct Rank: t::Linear {
                 // The down branch must restore the x/g swap before sum_norm.
                 if(fused(m))return;
                 mark("comm");
+                if(n==2&&m<=64&&wire==c::Wire::BF16&&env("GLIMMER_PAIR_BRANCH",1)){
+                    CU(c::pair_branch(full,tmp,z.branch,m*H,blocks,st));
+                    mark("verify");return;
+                }
                 if(m>128&&link.size&&(op!=t::Op::o||n==na)){
                     CU(prefill::sum(link,tmp,sum,z.branch,m,wire==c::Wire::BF16,env("GLIMMER_PP_CTAS",12),st));
                     mark("verify");
@@ -576,6 +580,16 @@ struct Rank: t::Linear {
         if(pad)trim_prefix<<<dim3(pad,5),256,0,stream>>>(state,cache,w.state,pad,with_draft);
         CU(cudaGetLastError());
     }
+    void propose_slot(){
+        if(proposal<0){
+            CU(d::append(model,ops,state,w.taps,cache,buf,stream));
+            CU(d::draft16(model,ops,state,cache,buf,stream));
+        }else{
+            d::Proposal plan{static_cast<float*>(scratch),dp==2?&draft_group:nullptr,
+                             bool(proposal&1),bool(proposal&2),bool(proposal&4),bool(proposal&8)};
+            CU(d::propose(model,ops,state,w.taps,cache,buf,plan,stream));
+        }
+    }
     void round(bool serial){
         mark(serial?"verify":"draft");
         if(serial){
@@ -583,14 +597,7 @@ struct Rank: t::Linear {
             engine->shadow(1,stream);engine->commit(0,stream);
             advance_serial<<<1,1,0,stream>>>(state,buf->target,out);
         }else{
-            if(proposal<0){
-                CU(d::append(model,ops,state,w.taps,cache,buf,stream));
-                CU(d::draft16(model,ops,state,cache,buf,stream));
-            }else{
-                d::Proposal plan{static_cast<float*>(scratch),dp==2?&draft_group:nullptr,
-                                 bool(proposal&1),bool(proposal&2),bool(proposal&4),bool(proposal&8)};
-                CU(d::propose(model,ops,state,w.taps,cache,buf,plan,stream));
-            }
+            propose_slot();
             mark("verify");
             if(directed){
                 // Acceptance on a fixed trajectory. Every row that can be
